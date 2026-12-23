@@ -1,0 +1,67 @@
+# Works both ways: project files in the repository, or just ABSOLUTE-CHAOS-checkpoint-*.zip in the root.
+name: Build mod
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the project (unpack the newest ZIP if there is one)
+        run: |
+          zip=$(ls ABSOLUTE-CHAOS*.zip 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$zip" ]; then
+            mkdir unpacked && unzip -q "$zip" -d unpacked
+            settings=$(find unpacked -name settings.gradle | head -n 1)
+          else
+            settings=$(find . -name settings.gradle | head -n 1)
+          fi
+          test -n "$settings" || { echo "::error::settings.gradle not found"; exit 1; }
+          echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and test
+        run: |
+          set -o pipefail
+          cd "$PROJECT"
+          chmod +x gradlew
+          ./gradlew build --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: absolute-chaos-jar
+          path: ${{ env.PROJECT }}/build/libs/*.jar
+          if-no-files-found: error
+
+      - name: Show compile errors on the run page
+        if: failure()
+        run: |
+          {
+            echo '### Errors (copy this to Claude)'
+            echo '```'
+            grep -E -A3 'error:|FAILURE|went wrong' build-log.txt | head -n 150
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload log when the build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-log.txt
+
