@@ -12,22 +12,31 @@ jobs:
       matrix:
         include:
           - mod: chaoslink
-            archive: 'CHAOS-LINK-CP11.zip'
+            pattern: 'CHAOS-LINK-CP*.zip'
             project: 'unpacked/chaoslink'
           - mod: absolutechaos
-            archive: 'ABSOLUTE-CHAOS-0_4_0-cp6(2).zip'
+            pattern: 'ABSOLUTE-CHAOS-[0-9]*.zip'
             project: 'unpacked'
     steps:
       - uses: actions/checkout@v4
       - name: Unpack project
         env:
-          ARCHIVE: ${{ matrix.archive }}
+          PATTERN: ${{ matrix.pattern }}
           PROJECT: ${{ matrix.project }}
         run: |
+          shopt -s nullglob
+          archives=( $PATTERN )
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::No archive matching $PATTERN in repository root"
+            ls -la
+            exit 1
+          fi
+          ARCHIVE=$(printf '%s\n' "${archives[@]}" | sort -V | tail -n 1)
+          echo "Selected archive: $ARCHIVE"
           mkdir unpacked
           unzip -q "$ARCHIVE" -d unpacked
-          test -f "$PROJECT/build.gradle"
-          test -f "$PROJECT/gradlew"
+          test -f "$PROJECT/build.gradle" || { echo "::error::Missing $PROJECT/build.gradle"; exit 1; }
+          test -f "$PROJECT/gradlew" || { echo "::error::Missing $PROJECT/gradlew"; exit 1; }
           if find unpacked -type f \( -name '*.secret' -o -name 'secrets.local' \) | grep -q .; then
             echo 'Remove secret files before building'; exit 1
           fi
