@@ -1,67 +1,80 @@
-# Works both ways: project files in the repository, or just ABSOLUTE-CHAOS-checkpoint-*.zip in the root.
-name: Build mod
-
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
+name: Build both CHAOS mods
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
-
 jobs:
   build:
+    name: Build ${{ matrix.mod }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mod: chaoslink
+            archive: 'CHAOS-LINK-CP11.zip'
+            project: 'unpacked/chaoslink'
+          - mod: absolutechaos
+            archive: 'ABSOLUTE-CHAOS-0_4_0-cp6(2).zip'
+            project: 'unpacked'
     steps:
       - uses: actions/checkout@v4
-
-      - name: Find the project (unpack the newest ZIP if there is one)
+      - name: Unpack project
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          PROJECT: ${{ matrix.project }}
         run: |
-          zip=$(ls ABSOLUTE-CHAOS*.zip 2>/dev/null | sort -V | tail -n 1)
-          if [ -n "$zip" ]; then
-            mkdir unpacked && unzip -q "$zip" -d unpacked
-            settings=$(find unpacked -name settings.gradle | head -n 1)
-          else
-            settings=$(find . -name settings.gradle | head -n 1)
+          mkdir unpacked
+          unzip -q "$ARCHIVE" -d unpacked
+          test -f "$PROJECT/build.gradle"
+          test -f "$PROJECT/gradlew"
+          if find unpacked -type f \( -name '*.secret' -o -name 'secrets.local' \) | grep -q .; then
+            echo 'Remove secret files before building'; exit 1
           fi
-          test -n "$settings" || { echo "::error::settings.gradle not found"; exit 1; }
-          echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
-
       - uses: actions/setup-java@v4
         with:
           java-version: '25'
-          distribution: 'temurin'
-
+          distribution: temurin
       - uses: gradle/actions/setup-gradle@v4
-
       - name: Build and test
+        working-directory: ${{ matrix.project }}
         run: |
           set -o pipefail
-          cd "$PROJECT"
           chmod +x gradlew
           ./gradlew build --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"
-
-      - name: Upload JAR
-        uses: actions/upload-artifact@v4
+      - name: Check and collect JAR
+        env:
+          PROJECT: ${{ matrix.project }}
+          MOD: ${{ matrix.mod }}
+        run: |
+          mapfile -t jars < <(find "$PROJECT/build/libs" -maxdepth 1 -type f -name "$MOD-*.jar" ! -name '*-slim.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-dev.jar')
+          if [ "${#jars[@]}" -ne 1 ]; then echo 'Expected exactly one release JAR'; printf '%s\n' "${jars[@]}"; exit 1; fi
+          jar="${jars[0]}"
+          unzip -Z1 "$jar" > jar-list.txt
+          grep -Fxq 'META-INF/neoforge.mods.toml' jar-list.txt
+          if [ "$MOD" = chaoslink ]; then
+            for f in 'net/dv8tion/jda/api/JDA.class' 'dev/chaoslink/ChaosLinkMod.class' 'dev/chaoslink/shaded/okhttp3/'; do
+              grep -Fq "$f" jar-list.txt || { echo "Missing in JAR: $f"; exit 1; }
+            done
+            if grep -qE '^(com/google/gson|org/slf4j)/' jar-list.txt; then echo 'JAR duplicates Minecraft libraries'; exit 1; fi
+          fi
+          mkdir dist
+          cp "$jar" dist/
+      - uses: actions/upload-artifact@v4
         with:
-          name: absolute-chaos-jar
-          path: ${{ env.PROJECT }}/build/libs/*.jar
+          name: ${{ matrix.mod }}-jar
+          path: dist/*.jar
           if-no-files-found: error
-
-      - name: Show compile errors on the run page
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.mod }}-build-log
+          path: |
+            build-log.txt
+            jar-list.txt
+          if-no-files-found: ignore
+      - name: Show errors
         if: failure()
         run: |
-          {
-            echo '### Errors (copy this to Claude)'
-            echo '```'
-            grep -E -A3 'error:|FAILURE|went wrong' build-log.txt | head -n 150
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload log when the build fails
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build-log.txt
+          { echo '### Build errors'; echo '```'; if [ -f build-log.txt ]; then grep -E -A3 'error:|FAILURE|went wrong|AssertionError' build-log.txt | head -n 150 || true; fi; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
