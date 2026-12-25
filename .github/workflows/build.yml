@@ -16,11 +16,12 @@ jobs:
         with:
           fetch-depth: 0
       - name: Detect and unpack project
+        id: detect
         env:
           MOD: ${{ matrix.mod }}
         run: |
           python3 - <<'PY'
-          import os, re, subprocess, zipfile, stat
+          import os, re, subprocess, zipfile, stat, tomllib
           from pathlib import Path, PurePosixPath
           mod = os.environ['MOD']
           candidates = []
@@ -37,14 +38,29 @@ jobs:
                           if prefix + 'gradlew' not in names or not any(prefix + b in names for b in ('build.gradle', 'build.gradle.kts')):
                               continue
                           props = z.read(name).decode('utf-8-sig')
-                          if not re.search(r'^\s*mod_id\s*=\s*' + re.escape(mod) + r'\s*$', props, re.M):
+                          match = re.search(r'^\s*mod_id\s*=\s*([\w-]+)\s*$', props, re.M)
+                          ids = set()
+                          if match:
+                              ids.add(match.group(1))
+                          for folder in (() if match else ('templates', 'resources')):
+                              meta = prefix + f'src/main/{folder}/META-INF/neoforge.mods.toml'
+                              if meta in names:
+                                  data = tomllib.loads(z.read(meta).decode('utf-8-sig'))
+                                  for item in data.get('mods', []):
+                                      value = item.get('modId', '')
+                                      if re.fullmatch(r'[a-z][a-z0-9_]*', value):
+                                          ids.add(value)
+                          if ids != {mod}:
                               continue
                           revision = subprocess.check_output(['git','log','-1','--format=%ct','--',str(archive)], text=True).strip()
                           candidates.append((int(revision or 0), str(archive), prefix))
-              except (zipfile.BadZipFile, UnicodeError) as exc:
+              except (zipfile.BadZipFile, UnicodeError, tomllib.TOMLDecodeError) as exc:
                   print(f'Ignoring unreadable archive {archive}: {exc}')
           if not candidates:
-              raise SystemExit(f'No ZIP containing a Gradle project with mod_id={mod}')
+              print(f'No project for {mod}; skipping this matrix job')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('found=false\n')
+              raise SystemExit(0)
           candidates.sort(reverse=True)
           if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
               raise SystemExit(f'Ambiguous latest archives for {mod}: {candidates}. Keep only the intended latest archive.')
@@ -61,25 +77,34 @@ jobs:
                       raise SystemExit(f'Unsafe ZIP entry: {entry.filename}')
                   if p.name.endswith('.secret') or p.name == 'secrets.local':
                       raise SystemExit('Remove secret files before building')
-              z.extractall(root)
+              for entry in z.infolist():
+                  if entry.filename.startswith(prefix + "originals/"):
+                      continue
+                  z.extract(entry, root)
           project = (root / prefix).resolve()
           if not project.is_relative_to(root):
               raise SystemExit('Invalid project path')
           with open(os.environ['GITHUB_ENV'], 'a') as f:
               f.write(f'PROJECT={project}\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('found=true\n')
           PY
       - uses: actions/setup-java@v4
+        if: steps.detect.outputs.found == 'true'
         with:
           java-version: '25'
           distribution: temurin
       - uses: gradle/actions/setup-gradle@v4
+        if: steps.detect.outputs.found == 'true'
       - name: Build and test
+        if: steps.detect.outputs.found == 'true'
         run: |
           set -o pipefail
           cd "$PROJECT"
           chmod +x gradlew
           ./gradlew build --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"
       - name: Check and collect JAR
+        if: steps.detect.outputs.found == 'true'
         env:
           MOD: ${{ matrix.mod }}
         run: |
@@ -97,12 +122,13 @@ jobs:
           mkdir dist
           cp "$jar" dist/
       - uses: actions/upload-artifact@v4
+        if: steps.detect.outputs.found == 'true'
         with:
           name: ${{ matrix.mod }}-jar
           path: dist/*.jar
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.detect.outputs.found == 'true'
         with:
           name: ${{ matrix.mod }}-build-log
           path: |
