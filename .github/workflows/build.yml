@@ -10,50 +10,77 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mod: chaoslink
-            pattern: 'CHAOS-LINK-CP*.zip'
-            project: 'unpacked/chaoslink'
-          - mod: absolutechaos
-            pattern: 'ABSOLUTE-CHAOS-[0-9]*.zip'
-            project: 'unpacked'
+        mod: [chaoslink, absolutechaos]
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack project
+        with:
+          fetch-depth: 0
+      - name: Detect and unpack project
         env:
-          PATTERN: ${{ matrix.pattern }}
-          PROJECT: ${{ matrix.project }}
+          MOD: ${{ matrix.mod }}
         run: |
-          shopt -s nullglob
-          archives=( $PATTERN )
-          if [ "${#archives[@]}" -eq 0 ]; then
-            echo "::error::No archive matching $PATTERN in repository root"
-            ls -la
-            exit 1
-          fi
-          ARCHIVE=$(printf '%s\n' "${archives[@]}" | sort -V | tail -n 1)
-          echo "Selected archive: $ARCHIVE"
-          mkdir unpacked
-          unzip -q "$ARCHIVE" -d unpacked
-          test -f "$PROJECT/build.gradle" || { echo "::error::Missing $PROJECT/build.gradle"; exit 1; }
-          test -f "$PROJECT/gradlew" || { echo "::error::Missing $PROJECT/gradlew"; exit 1; }
-          if find unpacked -type f \( -name '*.secret' -o -name 'secrets.local' \) | grep -q .; then
-            echo 'Remove secret files before building'; exit 1
-          fi
+          python3 - <<'PY'
+          import os, re, subprocess, zipfile, stat
+          from pathlib import Path, PurePosixPath
+          mod = os.environ['MOD']
+          candidates = []
+          for archive in Path('.').iterdir():
+              if not archive.is_file() or archive.suffix.lower() != '.zip':
+                  continue
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      names = set(z.namelist())
+                      for name in sorted(names):
+                          if PurePosixPath(name).name != 'gradle.properties':
+                              continue
+                          prefix = name[:-len('gradle.properties')]
+                          if prefix + 'gradlew' not in names or not any(prefix + b in names for b in ('build.gradle', 'build.gradle.kts')):
+                              continue
+                          props = z.read(name).decode('utf-8-sig')
+                          if not re.search(r'^\s*mod_id\s*=\s*' + re.escape(mod) + r'\s*$', props, re.M):
+                              continue
+                          revision = subprocess.check_output(['git','log','-1','--format=%ct','--',str(archive)], text=True).strip()
+                          candidates.append((int(revision or 0), str(archive), prefix))
+              except (zipfile.BadZipFile, UnicodeError) as exc:
+                  print(f'Ignoring unreadable archive {archive}: {exc}')
+          if not candidates:
+              raise SystemExit(f'No ZIP containing a Gradle project with mod_id={mod}')
+          candidates.sort(reverse=True)
+          if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+              raise SystemExit(f'Ambiguous latest archives for {mod}: {candidates}. Keep only the intended latest archive.')
+          _, archive, prefix = candidates[0]
+          print(f'Selected {archive}; project root: {prefix or "."}')
+          root = Path('unpacked').resolve()
+          root.mkdir()
+          with zipfile.ZipFile(archive) as z:
+              if z.testzip() is not None:
+                  raise SystemExit('ZIP integrity check failed')
+              for entry in z.infolist():
+                  p = PurePosixPath(entry.filename)
+                  if p.is_absolute() or '..' in p.parts or '\\' in entry.filename or stat.S_ISLNK(entry.external_attr >> 16):
+                      raise SystemExit(f'Unsafe ZIP entry: {entry.filename}')
+                  if p.name.endswith('.secret') or p.name == 'secrets.local':
+                      raise SystemExit('Remove secret files before building')
+              z.extractall(root)
+          project = (root / prefix).resolve()
+          if not project.is_relative_to(root):
+              raise SystemExit('Invalid project path')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'PROJECT={project}\n')
+          PY
       - uses: actions/setup-java@v4
         with:
           java-version: '25'
           distribution: temurin
       - uses: gradle/actions/setup-gradle@v4
       - name: Build and test
-        working-directory: ${{ matrix.project }}
         run: |
           set -o pipefail
+          cd "$PROJECT"
           chmod +x gradlew
           ./gradlew build --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"
       - name: Check and collect JAR
         env:
-          PROJECT: ${{ matrix.project }}
           MOD: ${{ matrix.mod }}
         run: |
           mapfile -t jars < <(find "$PROJECT/build/libs" -maxdepth 1 -type f -name "$MOD-*.jar" ! -name '*-slim.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-dev.jar')
