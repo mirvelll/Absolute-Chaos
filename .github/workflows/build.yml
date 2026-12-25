@@ -1,5 +1,5 @@
-name: Build both CHAOS mods
-on: [push, pull_request, workflow_dispatch]
+name: Build all three MIRVEL mods
+"on": [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -10,11 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mod: [chaoslink, absolutechaos]
+        mod: [chaoslink, absolutechaos, mirvelfacecam]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Detect and unpack project
         id: detect
         env:
@@ -118,6 +119,11 @@ jobs:
               grep -Fq "$f" jar-list.txt || { echo "Missing in JAR: $f"; exit 1; }
             done
             if grep -qE '^(com/google/gson|org/slf4j)/' jar-list.txt; then echo 'JAR duplicates Minecraft libraries'; exit 1; fi
+          fi
+          if [ "$MOD" = mirvelfacecam ]; then
+            grep -Fxq 'META-INF/jarjar/metadata.json' jar-list.txt || { echo 'Missing Jar-in-Jar metadata'; exit 1; }
+            grep -Ei 'META-INF/jarjar/.*webcam-capture.*\.jar$' jar-list.txt || { echo 'Missing webcam-capture dependency'; exit 1; }
+            grep -Ei 'META-INF/jarjar/.*bridj.*\.jar$' jar-list.txt || { echo 'Missing BridJ dependency'; exit 1; }
           fi
           mkdir dist
           cp "$jar" dist/
